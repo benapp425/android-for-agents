@@ -1,0 +1,37 @@
+# OS images, disks, and app packages are downloaded at runtime and must
+# not be committed. BlissOS GApps builds contain proprietary Google
+# components that Google's terms do not allow this project to redistribute.
+# APKs and split archives are copyrighted by their publishers. Disk images
+# also accumulate private app data and logins.
+*.iso
+*.img
+*.qcow2
+*.qcow
+*.raw
+*.sfs
+*.efs
+*.apk
+*.apks
+*.xapk
+*.apkm
+*.obb
+
+# Runtime state, if a data directory is ever pointed at the repo.
+*.pid
+*.sock
+*.log
+*.ppm
+*.png
+/kernel
+/initrd.img
+/var/
+.android-agent/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Editor
+*~
+.DS_Store
