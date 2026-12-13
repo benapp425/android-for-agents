@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Drive a local Android guest (BlissOS under QEMU, by default) over adb.
+# See AGENTS.md for the tap / type / screenshot loop and the safety rules.
+set -euo pipefail
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=lib/common.sh
+source "$ROOT/lib/common.sh"
+# shellcheck source=lib/detect.sh
+source "$ROOT/lib/detect.sh"
+# shellcheck source=lib/deps.sh
+source "$ROOT/lib/deps.sh"
+# shellcheck source=lib/image.sh
+source "$ROOT/lib/image.sh"
+# shellcheck source=lib/qemu.sh
+source "$ROOT/lib/qemu.sh"
+# shellcheck source=lib/adb.sh
+source "$ROOT/lib/adb.sh"
+# shellcheck source=lib/backends.sh
+source "$ROOT/lib/backends.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: androidctl <command> [options]
+
+Setup and the guest
+  doctor                         Show KVM, binder, and tool detection
+  setup [--install-deps] [--force] [--dry-run]
+        [--backend qemu|redroid|waydroid]
+        [--accel kvm|tcg] [--disk-size 24G]
+  start [--dry-run] [--force]    Boot the guest. --force skips the clean-shutdown path on stop only
+  stop [--force]                 Power off. --force is a hard kill
+  status                         pid, adb, boot state
+  wait [--timeout SEC]           Block until sys.boot_completed is 1
+  fsck                           Repair the disk after a hard stop
+  log                            Last lines of the QEMU log
+  enable-adb                     Ask the guest serial shell to listen for adb
+
+See the screen and drive it
+  screenshot [FILE]              PNG path on stdout. adb screencap, else the QEMU monitor
+  ui [--xml]                     Readable UI nodes as JSON (or the raw uiautomator dump)
+  tap X Y                        Tap. You are responsible for what you tap
+  tap-text TEXT [--approved]     Tap a control by its label. Orders, payments, and send stay blocked until --approved
+  swipe X1 Y1 X2 Y2 [MS]
+  key KEYCODE                    BACK, HOME, ENTER, ...
+  text STRING                    Type text you already know. Not for passwords
+  launch PACKAGE
+  wait-text TEXT [--timeout SEC]
+  timezone AREA/CITY             Set the guest timezone (it otherwise stays on UTC)
+
+Apps
+  install PACKAGE [--file PATH | --url HTTPS] [--expect-cert HEX] [--verify-only]
+                                 F-Droid by package name, or a local APK/XAPK you supply
+
+Passwords
+  type-secret [--gui|--web] [--secret-field LABEL[@X,Y]] [--field LABEL[@X,Y]]
+              [--then-tap X Y] [--enter] [--tap-delay SEC]
+                                 The human types the secret. It is not printed, logged, or accepted on the command line.
+
+Data directory: $ANDROID_AGENT_HOME (default ~/.local/share/android-for-agents).
+Read README.md and AGENTS.md before driving an app.
+EOF
+}
+
+with_lock() {
+  mkdir -p "$ANDROID_AGENT_HOME"
+  chmod 700 "$ANDROID_AGENT_HOME"
+  exec 9>"$ANDROID_AGENT_HOME/lock"
+  if ! flock -n 9; then
+    die "another androidctl process holds the lock"
+  fi
+}
+
+setup_cmd() {
+  local install_deps=0 force=0 dry=0 backend="" accel_flag="" disk_size=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --install-deps) install_deps=1; shift ;;
+      --force) force=1; shift ;;
+      --dry-run) dry=1; shift ;;
+      --backend)
+        [[ $# -ge 2 ]] || die "--backend needs a value"
+        backend=$2
+        shift 2
+        ;;
+      --accel)
+        [[ $# -ge 2 ]] || die "--accel needs kvm or tcg"
+        accel_flag=$2
+        shift 2
+        ;;
+      --disk-size)
+        [[ $# -ge 2 ]] || die "--disk-size needs a value such as 24G"
+        disk_size=$2
+        shift 2
+        ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  load_config
+  apply_defaults
+  if [[ -n "$backend" ]]; then
+    ANDROID_AGENT_BACKEND=$backend
+  fi
+  if [[ -n "$disk_size" ]]; then
+    ANDROID_AGENT_DISK_SIZE=$disk_size
+  fi
+  if [[ -n "$accel_flag" ]]; then
+    ANDROID_AGENT_ACCEL=$accel_flag
+  elif kvm_usable; then
+    ANDROID_AGENT_ACCEL=kvm
+  else
+    ANDROID_AGENT_ACCEL=tcg
+  fi
+  validate_settings
+
+  if [[ "$dry" == 1 ]]; then
+    printf 'dry_run: yes\n'
+    printf 'backend: %s\n' "$ANDROID_AGENT_BACKEND"
+    printf 'accel: %s\n' "$ANDROID_AGENT_ACCEL"
+    printf 'data_dir: %s\n' "$ANDROID_AGENT_HOME"
+    printf 'iso: %s\n' "$(iso_path)"
+    printf 'iso_url: %s\n' "$BLISS_URL"
+    printf 'iso_sha256: %s\n' "$BLISS_SHA256"
+    printf 'disk_size: %s\n' "$ANDROID_AGENT_DISK_SIZE"
+    printf 'memory_mb: %s\n' "$ANDROID_AGENT_MEMORY_MB"
+    printf 'cpus: %s\n' "$ANDROID_AGENT_CPUS"
+    printf 'video: %s\n' "$ANDROID_AGENT_VIDEO"
+    if [[ "$ANDROID_AGENT_BACKEND" == qemu ]]; then
+      build_qemu_cmd "$ANDROID_AGENT_ACCEL"
+      print_qemu_cmd
+    fi
+    require_tools check || true
+    return 0
+  fi
+
+  with_lock
+  mkdir -p "$ANDROID_AGENT_HOME/boot" "$ANDROID_AGENT_HOME/cache/apk" "$ANDROID_AGENT_HOME/screenshots"
+  local flag=check
+  if [[ "$install_deps" == 1 ]]; then
+    flag=install
+  fi
+  require_tools "$flag"
+  warn_optional_tools
+
+  case "$ANDROID_AGENT_BACKEND" in
+    qemu)
+      trap cleanup_mounts EXIT
+      ISO_FILE=$(iso_path)
+      export ISO_FILE
+      download_iso
+      build_disk "$force"
+      write_config
+      trap - EXIT
+      cleanup_mounts
+      info "Setup finished. Next: androidctl start && androidctl wait"
+      ;;
+    redroid)
+      require_redroid
+      write_config
+      info "Redroid selected. Stock redroid has no BlissOS ARM translation. Next: androidctl start"
+      ;;
+    waydroid)
+      require_waydroid
+      write_config
+      info "Waydroid selected. Stock Waydroid has no BlissOS ARM translation. Next: androidctl start"
+      ;;
+    *)
+      die "unknown backend: $ANDROID_AGENT_BACKEND"
+      ;;
+  esac
+}
+
+start_cmd() {
+  local dry=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run) dry=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  load_config
+  apply_defaults
+  validate_settings
+  if [[ "$dry" != 1 ]]; then
+    with_lock
+  fi
+  case "$ANDROID_AGENT_BACKEND" in
+    qemu) start_qemu "$dry" ;;
+    redroid) start_redroid "$dry" ;;
+    waydroid) start_waydroid "$dry" ;;
+    *) die "unknown backend: $ANDROID_AGENT_BACKEND" ;;
+  esac
+}
+
+stop_cmd() {
+  local force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  load_config
+  apply_defaults
+  with_lock
+  case "${ANDROID_AGENT_BACKEND:-qemu}" in
+    qemu) stop_qemu "$force" ;;
+    redroid) stop_redroid ;;
+    waydroid) stop_waydroid ;;
+    *) die "unknown backend: $ANDROID_AGENT_BACKEND" ;;
+  esac
+}
+
+status_cmd() {
+  load_config
+  apply_defaults
+  case "${ANDROID_AGENT_BACKEND:-qemu}" in
+    qemu) status_qemu ;;
+    redroid) status_redroid ;;
+    waydroid) status_waydroid ;;
+    *) die "unknown backend: $ANDROID_AGENT_BACKEND" ;;
+  esac
+}
+
+wait_cmd() {
+  local timeout=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --timeout)
+        [[ $# -ge 2 ]] || die "--timeout needs seconds"
+        timeout=$2
+        shift 2
+        ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  load_config
+  apply_defaults
+  # A runtime.env from Waydroid overrides the adb serial.
+  if [[ -f "$ANDROID_AGENT_HOME/runtime.env" ]]; then
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ ^ANDROID_AGENT_ADB_SERIAL= ]] || continue
+      key=${line%%=*}
+      val=${line#*=}
+      if config_key_ok "$key"; then
+        printf -v "$key" '%s' "$val"
+        # shellcheck disable=SC2163
+        export "${key?}"
+      fi
+    done <"$ANDROID_AGENT_HOME/runtime.env"
+  fi
+  wait_boot "$timeout"
+}
+
+main() {
+  local cmd=${1:-help}
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+  case "$cmd" in
+    help | -h | --help) usage ;;
+    doctor) doctor ;;
+    setup) setup_cmd "$@" ;;
+    start) start_cmd "$@" ;;
+    stop) stop_cmd "$@" ;;
+    status) status_cmd ;;
+    wait) wait_cmd "$@" ;;
+    fsck) load_config; apply_defaults; cmd_fsck ;;
+    log) load_config; cmd_log ;;
+    enable-adb) load_config; apply_defaults; cmd_enable_adb ;;
+    screenshot) load_config; apply_defaults; cmd_screenshot "$@" ;;
+    ui) load_config; apply_defaults; cmd_ui "$@" ;;
+    tap) load_config; apply_defaults; cmd_tap "$@" ;;
+    tap-text) load_config; apply_defaults; cmd_tap_text "$@" ;;
+    swipe) load_config; apply_defaults; cmd_swipe "$@" ;;
+    key) load_config; apply_defaults; cmd_key "$@" ;;
+    text) load_config; apply_defaults; cmd_text "$@" ;;
+    launch) load_config; apply_defaults; cmd_launch "$@" ;;
+    wait-text) load_config; apply_defaults; cmd_wait_text "$@" ;;
+    timezone) load_config; apply_defaults; cmd_timezone "$@" ;;
+    install) load_config; apply_defaults; cmd_install "$@" ;;
+    type-secret) load_config; apply_defaults; cmd_type_secret "$@" ;;
+    *)
+      usage >&2
+      die "unknown command: $cmd"
+      ;;
+  esac
+}
+
+main "$@"
